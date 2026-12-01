@@ -270,6 +270,75 @@ async function decodeTo16k(blob) {
   return mono;
 }
 
+// Kütüphanenin kendi 30 sn'lik bölme-birleştirme yöntemi Türkçe uzun kayıtlarda kelime kaybına ve
+// uydurma kelimelere yol açtı. Bunun yerine sesi, sessiz anlara denk gelen en fazla 28 sn'lik
+// parçalara bölüp her parçayı ayrı çözümlüyoruz.
+function splitOnSilence(audio, sr = 16000, maxSec = 28, minSec = 10) {
+  const frame = sr * 0.02;
+  const n = Math.floor(audio.length / frame);
+  const energy = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    let s = 0;
+    for (let k = f * frame; k < (f + 1) * frame; k++) s += audio[k] * audio[k];
+    energy[f] = s / frame;
+  }
+  // Kaydın en sessiz %20'lik diliminden biraz yükseği "sessizlik" sayılır
+  const quiet = Float32Array.from(energy).sort()[Math.floor(n * 0.2)] * 1.5 + 1e-10;
+  const pieces = [];
+  let start = 0;
+  while (audio.length - start > maxSec * sr) {
+    const lo = Math.floor((start + minSec * sr) / frame), hi = Math.floor((start + maxSec * sr) / frame);
+    // Aralıktaki en uzun sessizliğin ortasından kes; hiç yoksa en sessiz kareden
+    let bestLen = 0, bestMid = -1, runStart = -1, minF = lo;
+    for (let f = lo; f <= hi; f++) {
+      const isQuiet = f < hi && energy[f] <= quiet;
+      if (f < hi && energy[f] < energy[minF]) minF = f;
+      if (isQuiet && runStart < 0) runStart = f;
+      if (!isQuiet && runStart >= 0) {
+        if (f - runStart > bestLen) { bestLen = f - runStart; bestMid = Math.floor((runStart + f) / 2); }
+        runStart = -1;
+      }
+    }
+    const cut = (bestLen >= 5 ? bestMid : minF) * frame;
+    pieces.push([start, cut]);
+    start = cut;
+  }
+  pieces.push([start, audio.length]);
+  return pieces;
+}
+
+// Whisper bazen aynı ifadeyi sonsuza kadar tekrarlar ("bir ücreti bir ücreti ...").
+function looksRepetitive(text, sec) {
+  const w = words(text);
+  if (w.length > sec * 4.5) return true; // saniyede 4,5 kelimeden hızlı okuma gerçekçi değil
+  const seen = {};
+  for (let i = 0; i + 3 <= w.length; i++) {
+    const g = w.slice(i, i + 3).join(' ');
+    seen[g] = (seen[g] || 0) + 1;
+    if (seen[g] >= 3) return true;
+  }
+  return false;
+}
+
+let lastRetries = 0;
+
+async function transcribe(asr, audio, lang) {
+  const parts = [];
+  lastRetries = 0;
+  for (const [a, b] of splitOnSilence(audio)) {
+    const piece = audio.slice(a, b);
+    const sec = (b - a) / 16000;
+    const opts = { language: lang, task: 'transcribe', max_new_tokens: Math.min(440, Math.ceil(sec * 10) + 20) };
+    let text = (await asr(piece, opts)).text;
+    if (looksRepetitive(text, sec)) {
+      lastRetries++;
+      text = (await asr(piece, { ...opts, no_repeat_ngram_size: 3, repetition_penalty: 1.2 })).text;
+    }
+    parts.push(text);
+  }
+  return parts.join(' ');
+}
+
 // ── Metin karşılaştırma ──
 function words(s) {
   return s.toLocaleLowerCase('tr')
@@ -360,10 +429,10 @@ $('run-btn').addEventListener('click', async () => {
     status('Yazıya çevriliyor… (sayfa birkaç saniye donabilir)');
     await new Promise(r => setTimeout(r, 50));
     const t1 = performance.now();
-    const out = await asr(audio, { language: lang, task: 'transcribe', chunk_length_s: 30, stride_length_s: 5 });
+    const text = await transcribe(asr, audio, lang);
     const inferSec = (performance.now() - t1) / 1000;
 
-    const hyp = words(out.text);
+    const hyp = words(text);
     const { ops, read } = align(ref, hyp);
     const S = ops.filter(o => o.type === 'sub').length;
     const Dl = ops.filter(o => o.type === 'del').length;
@@ -387,9 +456,12 @@ $('run-btn').addEventListener('click', async () => {
       deney: $('exp-type').value,
       not: $('exp-note').value,
       kayit: audioName,
+      surum: 2,
+      tekrar_duzeltme: lastRetries,
+      duyulan: text.trim(),
     };
     addLog(row);
-    showResult(row, ops, ref.slice(read), out.text);
+    showResult(row, ops, ref.slice(read), text);
     status(`Bitti: ${inferSec.toFixed(1)} sn'de çözümlendi.`);
   } catch (e) {
     console.error(e);
@@ -460,7 +532,7 @@ $('clear-btn').addEventListener('click', () => {
 });
 
 renderLog();
-window.__asr = { words, align, decodeTo16k, getPipe };
+window.__asr = { words, align, decodeTo16k, getPipe, transcribe, splitOnSilence };
 </script>
 </body>
 </html>
