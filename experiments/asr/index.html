@@ -152,7 +152,7 @@
       <span><span class="w sub">hata</span></span>
       <span><span class="w del">atlandı</span></span>
       <span><span class="w ins">eklendi</span></span>
-      <span><span class="w rep">tekrar (hata sayılmaz)</span></span>
+      <span><span class="w rep">tekrar / deneme (hata sayılmaz)</span></span>
       <span><span class="w rest">okunmadı</span></span>
     </div>
     <div class="raw" id="raw"></div>
@@ -377,6 +377,12 @@ function similar(ref, hyp) {
   if (ref === hyp) return true;
   return lev(ref, hyp) <= Math.max(1, Math.floor(ref.length * 0.34));
 }
+// Heceleyerek deneme: "kı… kı… kısmımız" gibi, sonraki kelimenin başı (veya başına çok yakın bir parça)
+function isAttempt(h, next) {
+  if (!next || h.length >= next.length) return false;
+  if (next.startsWith(h)) return true;
+  return h.length >= 3 && lev(h, next.slice(0, h.length)) <= 1;
+}
 const SIM_COST = 0.5; // benzer kelime eşleşmesinin maliyeti (aynı: 0, farklı: 1)
 const subCost = (r, h) => r === h ? 0 : similar(r, h) ? SIM_COST : 1;
 const EPS = 1e-9;
@@ -391,19 +397,21 @@ function align(ref, hyp) {
   const D = Array.from({ length: n + 1 }, () => new Float64Array(m + 1));
   const mergeCost = (i, j) => {
     if (j < 2) return Infinity;
-    const c = subCost(ref[i - 1], hyp[j - 2] + hyp[j - 1]);
-    return c < 1 ? c : Infinity;
+    const r = ref[i - 1], h = hyp[j - 2] + hyp[j - 1];
+    if (r === h) return 0;
+    return lev(r, h) <= 1 ? SIM_COST : Infinity; // birleştirmede yalnızca 1 harf farka izin ver
   };
-  // Bir önceki duyulan kelimenin tekrarı ucuz eklenir (çocuk tekrarı veya kendini düzeltme)
-  const insCost = j => (j >= 2 && similar(hyp[j - 2], hyp[j - 1])) ? 0.3 : 1;
+  // Tekrar (önceki duyulan kelimenin aynısı) ve heceleyerek deneme (sıradaki kelimenin başı) ucuz eklenir
+  const insCost = (i, j) =>
+    ((j >= 2 && similar(hyp[j - 2], hyp[j - 1])) || isAttempt(hyp[j - 1], ref[i])) ? 0.3 : 1;
   for (let i = 0; i <= n; i++) D[i][0] = i;
-  for (let j = 1; j <= m; j++) D[0][j] = D[0][j - 1] + insCost(j);
+  for (let j = 1; j <= m; j++) D[0][j] = D[0][j - 1] + insCost(0, j);
   for (let i = 1; i <= n; i++) {
     for (let j = 1; j <= m; j++) {
       D[i][j] = Math.min(
         D[i - 1][j - 1] + subCost(ref[i - 1], hyp[j - 1]),
         D[i - 1][j] + 1,
-        D[i][j - 1] + insCost(j),
+        D[i][j - 1] + insCost(i, j),
         j >= 2 ? D[i - 1][j - 2] + mergeCost(i, j) : Infinity,
       );
     }
@@ -432,13 +440,25 @@ function align(ref, hyp) {
   }
   ops.reverse();
 
-  // Eklenen kelime komşu kelimenin tekrarıysa hata sayma
+  // Okuma bir kelimeyi deneyerek bittiyse ("… kı kı kıslı"), o kelime okunmuş ama yanlış okunmuş sayılır
+  let last = ops.length;
+  while (last > 0 && ops[last - 1].type === 'ins') last--;
+  const tail = ops.slice(last).map(o => o.hyp);
+  if (end < n && tail.some(h => isAttempt(h, ref[end]))) {
+    const h = tail[tail.length - 1];
+    ops.splice(last, tail.length, ...tail.slice(0, -1).map(x => ({ type: 'rep', hyp: x })),
+      { type: subCost(ref[end], h) < 1 ? 'unc' : 'sub', ref: ref[end], hyp: h });
+    end++;
+  }
+
+  // Eklenen kelime komşu kelimenin tekrarı ya da sıradaki kelimeyi heceleyerek denemeyse hata sayma
   const said = o => o.hyp ?? o.ref;
   for (let k = 0; k < ops.length; k++) {
     if (ops[k].type !== 'ins') continue;
     const w = ops[k].hyp;
     const near = [ops[k - 1], ops[k + 1]].filter(Boolean);
-    if (near.some(o => (o.ref && similar(o.ref, w)) || (said(o) && similar(said(o), w)))) ops[k].type = 'rep';
+    const next = ops.slice(k + 1).find(o => o.ref)?.ref ?? ref[end];
+    if (near.some(o => (o.ref && similar(o.ref, w)) || (said(o) && similar(said(o), w))) || isAttempt(w, next)) ops[k].type = 'rep';
   }
   return { ops, read: end };
 }
@@ -552,7 +572,7 @@ function showResult(row, ops, rest, rawText) {
     ['Emin olunmayan kelime', row.belirsiz],
     ['Okunan kelime', row.okunan_kelime],
     ['Hata / atlanan / eklenen', `${row.degisen} / ${row.atlanan} / ${row.eklenen}`],
-    ['Tekrar (hata değil)', row.tekrar],
+    ['Tekrar / deneme (hata değil)', row.tekrar],
     ['Çözümleme süresi', row.cozumleme_sn + ' sn'],
     ['Gerçek zamana oran', row.rtf + ' ×'],
     ['Model yükleme', row.yukleme_sn === 'önbellek' ? 'önbellekten' : row.yukleme_sn + ' sn'],
@@ -575,10 +595,13 @@ function loadLog() { try { return JSON.parse(localStorage.getItem(LOG_KEY) || '[
 function saveLog(rows) { try { localStorage.setItem(LOG_KEY, JSON.stringify(rows)); } catch (e) {} }
 function addLog(row) { const rows = loadLog(); rows.push(row); saveLog(rows); renderLog(); }
 
+// Eski ve yeni sürüm satırları farklı sütunlara sahip olabilir: tüm sütunların birleşimi
+function allCols(rows) { return [...new Set(rows.flatMap(r => Object.keys(r)))]; }
+
 function renderLog() {
   const rows = loadLog();
   if (!rows.length) { $('log-table').innerHTML = '<tr><td>Henüz ölçüm yok.</td></tr>'; return; }
-  const cols = Object.keys(rows[0]);
+  const cols = allCols(rows);
   $('log-table').innerHTML = `<tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr>` +
     rows.map(r => `<tr>${cols.map(c => `<td>${esc(r[c])}</td>`).join('')}</tr>`).join('');
 }
@@ -586,7 +609,7 @@ function renderLog() {
 $('csv-btn').addEventListener('click', () => {
   const rows = loadLog();
   if (!rows.length) return;
-  const cols = Object.keys(rows[0]);
+  const cols = allCols(rows);
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const csv = '﻿' + [cols.join(';'), ...rows.map(r => cols.map(c => q(r[c])).join(';'))].join('\r\n');
   const a = document.createElement('a');
@@ -602,7 +625,7 @@ $('clear-btn').addEventListener('click', () => {
 });
 
 renderLog();
-window.__asr = { words, align, similar, lev, looksRepetitive, decodeTo16k, getPipe, transcribe, splitOnSilence };
+window.__asr = { words, align, similar, lev, isAttempt, looksRepetitive, decodeTo16k, getPipe, transcribe, splitOnSilence };
 </script>
 </body>
 </html>
