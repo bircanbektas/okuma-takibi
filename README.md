@@ -5,6 +5,12 @@ families see their own child's progress at home.
 
 **Live:** https://bircanbektas.github.io/okuma-takibi/
 
+![Teacher overview: students, reading speed and topics](screenshots/overview.png)
+
+![A student's reading history with the class target range](screenshots/student-progress.png)
+
+*The screenshots use made-up sample students, not real data.*
+
 It is also my graduation project at Okan University (CENG/SWE 497). The goal is
 educational equity: more reading practice for children who have less support at home,
 with attention to both reading fluency and comprehension.
